@@ -259,6 +259,12 @@ fn cheap_similar(a: &[u8], b: &[u8]) -> bool {
     calc_hash(&a[..k]) == calc_hash(&b[..k])
 }
 
+/// One bucket of pending pack entries, all of the same object type.
+type EntryBucket = Vec<MetaAttached<Entry, EntryMeta>>;
+/// Four buckets in `[commits, trees, blobs, tags]` order. The fixed ordering matters because
+/// pack write-out iterates this tuple in place and the resulting byte order must not change.
+type Buckets = (EntryBucket, EntryBucket, EntryBucket, EntryBucket);
+
 impl PackEncoder {
     pub fn new(object_number: usize, window_size: usize, sender: mpsc::Sender<Vec<u8>>) -> Self {
         PackEncoder {
@@ -347,48 +353,12 @@ impl PackEncoder {
         mut entry_rx: mpsc::Receiver<MetaAttached<Entry, EntryMeta>>,
         enable_zstdelta: bool,
     ) -> Result<(), GitError> {
-        let head = encode_header(self.object_number);
-        self.send_data(head.clone()).await;
-        self.inner_hash.update(&head);
+        self.write_pack_header().await;
+        self.check_not_started()?;
 
-        // ensure only one decode can only invoke once
-        if self.start_encoding {
-            return Err(GitError::PackEncodeError(
-                "encoding operation is already in progress".to_string(),
-            ));
-        }
-
-        let mut commits: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut trees: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut blobs: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut tags: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        while let Some(entry) = entry_rx.recv().await {
-            match entry.inner.obj_type {
-                ObjectType::Commit => {
-                    commits.push(entry);
-                }
-                ObjectType::Tree => {
-                    trees.push(entry);
-                }
-                ObjectType::Blob => {
-                    blobs.push(entry);
-                }
-                ObjectType::Tag => {
-                    tags.push(entry);
-                }
-                _ => {
-                    return Err(GitError::PackEncodeError(format!(
-                        "object type `{}` is not supported by delta-window pack encoding",
-                        entry.inner.obj_type
-                    )));
-                }
-            }
-        }
-
-        commits.sort_by(magic_sort);
-        trees.sort_by(magic_sort);
-        blobs.sort_by(magic_sort);
-        tags.sort_by(magic_sort);
+        let mut buckets = Self::bucket_entries_by_type(&mut entry_rx).await?;
+        Self::sort_buckets(&mut buckets);
+        let (commits, trees, blobs, tags) = buckets;
         tracing::info!(
             "numbers :  commits: {:?} trees: {:?} blobs:{:?} tag :{:?}",
             commits.len(),
@@ -441,13 +411,73 @@ impl PackEncoder {
         )
         .map_err(|e| GitError::PackEncodeError(format!("Task join error: {e}")))?;
 
-        let commit_res = commit_results?;
-        let tree_res = tree_results?;
-        let blob_res = blob_results?;
-        let tag_res = tag_results?;
+        let all_res = vec![commit_results?, tree_results?, blob_results?, tag_results?];
 
-        let mut all_res = vec![commit_res, tree_res, blob_res, tag_res];
+        self.write_bucket_results(all_res).await;
+        self.finalize_hash_and_drop().await;
+        Ok(())
+    }
 
+    /// Emit the 12-byte pack header (`PACK` + version `2` + object count) and feed it into the
+    /// running hash. Reused by both delta-window and parallel encode paths so the produced
+    /// byte stream stays byte-for-byte identical between them.
+    async fn write_pack_header(&mut self) {
+        let head = encode_header(self.object_number);
+        self.send_data(head.clone()).await;
+        self.inner_hash.update(&head);
+    }
+
+    /// Re-entry guard: refuse to encode twice on the same encoder. Kept as a separate helper
+    /// because both delta-window and parallel encode paths need the exact same guard.
+    fn check_not_started(&mut self) -> Result<(), GitError> {
+        if self.start_encoding {
+            return Err(GitError::PackEncodeError(
+                "encoding operation is already in progress".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Drain the entry channel and split entries by `ObjectType` into the four buckets used by
+    /// the delta-window pipeline. Returns `PackEncodeError` as soon as an unsupported (typically
+    /// AI) object type appears, matching the original inline behaviour.
+    async fn bucket_entries_by_type(
+        entry_rx: &mut mpsc::Receiver<MetaAttached<Entry, EntryMeta>>,
+    ) -> Result<Buckets, GitError> {
+        let mut commits: EntryBucket = Vec::new();
+        let mut trees: EntryBucket = Vec::new();
+        let mut blobs: EntryBucket = Vec::new();
+        let mut tags: EntryBucket = Vec::new();
+        while let Some(entry) = entry_rx.recv().await {
+            match entry.inner.obj_type {
+                ObjectType::Commit => commits.push(entry),
+                ObjectType::Tree => trees.push(entry),
+                ObjectType::Blob => blobs.push(entry),
+                ObjectType::Tag => tags.push(entry),
+                _ => {
+                    return Err(GitError::PackEncodeError(format!(
+                        "object type `{}` is not supported by delta-window pack encoding",
+                        entry.inner.obj_type
+                    )));
+                }
+            }
+        }
+        Ok((commits, trees, blobs, tags))
+    }
+
+    /// Apply `magic_sort` in place to every bucket. The four-way ordering it produces is part of
+    /// the pack file's binary identity, so this helper exists to make that contract explicit.
+    fn sort_buckets(buckets: &mut Buckets) {
+        buckets.0.sort_by(magic_sort);
+        buckets.1.sort_by(magic_sort);
+        buckets.2.sort_by(magic_sort);
+        buckets.3.sort_by(magic_sort);
+    }
+
+    /// Write the per-bucket encoded objects to the pack stream and accumulate `idx_entries`.
+    /// The outer iteration order over `all_res` (commits → trees → blobs → tags) is part of the
+    /// pack's byte identity and must not change.
+    async fn write_bucket_results(&mut self, mut all_res: Vec<Vec<(Vec<u8>, IndexEntry)>>) {
         let mut idx_entries = Vec::new();
         for res in &mut all_res {
             for data in res {
@@ -456,16 +486,16 @@ impl PackEncoder {
                 idx_entries.push(data.1.clone());
             }
         }
-
         self.idx_entries = Some(idx_entries);
+    }
 
-        // Hash signature
+    /// Finalise the running hash, emit the trailing pack hash, and close the pack sender. Used
+    /// by both encode paths so finalisation never drifts between them.
+    async fn finalize_hash_and_drop(&mut self) {
         let hash_result = self.inner_hash.clone().finalize();
         self.final_hash = Some(ObjectHash::from_bytes(&hash_result).unwrap());
         self.send_data(hash_result.to_vec()).await;
-
         self.drop_sender();
-        Ok(())
     }
 
     /// Try to encode as delta using objects in window
@@ -483,80 +513,10 @@ impl PackEncoder {
         let mut current_offset = 0usize;
         let mut window: VecDeque<(Entry, usize)> = VecDeque::with_capacity(window_size);
         let mut res: Vec<(Vec<u8>, IndexEntry)> = Vec::new();
-        //let mut idx_entries: Vec<IndexEntry> = Vec::new();
 
         for entry in bucket.iter_mut() {
-            //let entry_for_window = entry.clone();
-            // 每次循环重置最佳基对象选择
-            let mut best_base: Option<&(Entry, usize)> = None;
-            let mut best_rate: f64 = 0.0;
-            let tie_epsilon: f64 = 0.15;
-
-            let candidates: Vec<_> = window
-                .par_iter()
-                .with_min_len(3)
-                .filter_map(|try_base| {
-                    if try_base.0.obj_type != entry.obj_type {
-                        return None;
-                    }
-
-                    if try_base.0.chain_len >= MAX_CHAIN_LEN {
-                        return None;
-                    }
-
-                    if try_base.0.hash == entry.hash {
-                        return None;
-                    }
-
-                    let sym_ratio = (try_base.0.data.len().min(entry.data.len()) as f64)
-                        / (try_base.0.data.len().max(entry.data.len()) as f64);
-                    if sym_ratio < 0.5 {
-                        return None;
-                    }
-
-                    if !cheap_similar(&try_base.0.data, &entry.data) {
-                        return None;
-                    }
-
-                    let rate = if (try_base.0.data.len() + entry.data.len()) / 2 > 64 {
-                        delta::heuristic_encode_rate_parallel(&try_base.0.data, &entry.data)
-                    } else {
-                        delta::encode_rate(&try_base.0.data, &entry.data)
-                        // let try_delta_obj = zstdelta::diff(&try_base.0.data, &entry.data).unwrap();
-                        // 1.0 - try_delta_obj.len() as f64 / entry.data.len() as f64
-                    };
-
-                    if rate > MIN_DELTA_RATE {
-                        Some((rate, try_base))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for (rate, try_base) in candidates {
-                match best_base {
-                    None => {
-                        best_rate = rate;
-                        //best_base_offset = current_offset - try_base.1;
-                        best_base = Some(try_base);
-                    }
-                    Some(best_base_ref) => {
-                        let is_better = if rate > best_rate + tie_epsilon {
-                            true
-                        } else if (rate - best_rate).abs() <= tie_epsilon {
-                            try_base.0.chain_len > best_base_ref.0.chain_len
-                        } else {
-                            false
-                        };
-
-                        if is_better {
-                            best_rate = rate;
-                            best_base = Some(try_base);
-                        }
-                    }
-                }
-            }
+            let candidates = Self::score_delta_candidates(&window, entry);
+            let best_base = Self::pick_best_base(candidates);
 
             let mut entry_for_window = entry.clone();
 
@@ -572,7 +532,6 @@ impl PackEncoder {
                     entry.obj_type = ObjectType::OffsetDelta;
                     delta::encode(&best_base.0.data, &entry.data)
                 };
-                //entry.obj_type = ObjectType::OffsetDelta;
                 entry.data = delta;
                 entry.chain_len = best_base.0.chain_len + 1;
                 current_offset - best_base.1
@@ -590,6 +549,98 @@ impl PackEncoder {
         Ok(res)
     }
 
+    /// Score every entry in the delta `window` against `entry` and return the subset that
+    /// passes the type / chain / size / cheap-similar / `MIN_DELTA_RATE` filters along with
+    /// the heuristic encode rate.
+    ///
+    /// Extracted from `try_as_offset_delta` so the filter + scoring stage can be unit-tested
+    /// in isolation. The filter cascade, similarity threshold (`0.5`), and the
+    /// `heuristic_encode_rate_parallel` / `encode_rate` selection (64-byte cutoff) must match
+    /// the original inline logic byte-for-byte — any change would shift which entries become
+    /// delta bases and thus mutate the pack stream.
+    fn score_delta_candidates<'a>(
+        window: &'a VecDeque<(Entry, usize)>,
+        entry: &Entry,
+    ) -> Vec<(f64, &'a (Entry, usize))> {
+        window
+            .par_iter()
+            .with_min_len(3)
+            .filter_map(|try_base| {
+                if try_base.0.obj_type != entry.obj_type {
+                    return None;
+                }
+
+                if try_base.0.chain_len >= MAX_CHAIN_LEN {
+                    return None;
+                }
+
+                if try_base.0.hash == entry.hash {
+                    return None;
+                }
+
+                let sym_ratio = (try_base.0.data.len().min(entry.data.len()) as f64)
+                    / (try_base.0.data.len().max(entry.data.len()) as f64);
+                if sym_ratio < 0.5 {
+                    return None;
+                }
+
+                if !cheap_similar(&try_base.0.data, &entry.data) {
+                    return None;
+                }
+
+                let rate = if (try_base.0.data.len() + entry.data.len()) / 2 > 64 {
+                    delta::heuristic_encode_rate_parallel(&try_base.0.data, &entry.data)
+                } else {
+                    delta::encode_rate(&try_base.0.data, &entry.data)
+                };
+
+                if rate > MIN_DELTA_RATE {
+                    Some((rate, try_base))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Choose the best delta base from a candidate list using the original tie-break rule:
+    /// prefer the higher `rate`; when two candidates are within `tie_epsilon = 0.15` of each
+    /// other, prefer the one with the longer existing chain (so cold entries become bases for
+    /// later objects more often).
+    ///
+    /// Extracted so the tie-break can be exercised independently. Must preserve the exact
+    /// thresholds and the "first candidate wins" seed behaviour, because changing them would
+    /// alter which base is picked and therefore the pack byte stream.
+    fn pick_best_base(candidates: Vec<(f64, &(Entry, usize))>) -> Option<&(Entry, usize)> {
+        let mut best_base: Option<&(Entry, usize)> = None;
+        let mut best_rate: f64 = 0.0;
+        let tie_epsilon: f64 = 0.15;
+
+        for (rate, try_base) in candidates {
+            match best_base {
+                None => {
+                    best_rate = rate;
+                    best_base = Some(try_base);
+                }
+                Some(best_base_ref) => {
+                    let is_better = if rate > best_rate + tie_epsilon {
+                        true
+                    } else if (rate - best_rate).abs() <= tie_epsilon {
+                        try_base.0.chain_len > best_base_ref.0.chain_len
+                    } else {
+                        false
+                    };
+
+                    if is_better {
+                        best_rate = rate;
+                        best_base = Some(try_base);
+                    }
+                }
+            }
+        }
+        best_base
+    }
+
     /// Parallel encode with rayon, only works when window_size == 0 (no delta)
     pub async fn parallel_encode(
         &mut self,
@@ -601,16 +652,8 @@ impl PackEncoder {
             ));
         }
 
-        let head = encode_header(self.object_number);
-        self.send_data(head.clone()).await;
-        self.inner_hash.update(&head);
-
-        // ensure only one decode can only invoke once
-        if self.start_encoding {
-            return Err(GitError::PackEncodeError(
-                "encoding operation is already in progress".to_string(),
-            ));
-        }
+        self.write_pack_header().await;
+        self.check_not_started()?;
 
         let mut idx_entries = Vec::new();
         let batch_size = usize::max(1000, entry_rx.max_capacity() / 10); // A temporary value, not optimized
@@ -669,13 +712,8 @@ impl PackEncoder {
             );
         }
 
-        // hash signature
-        let hash_result = self.inner_hash.clone().finalize();
-        self.final_hash = Some(ObjectHash::from_bytes(&hash_result).unwrap());
-        self.send_data(hash_result.to_vec()).await;
-        self.drop_sender();
-
         self.idx_entries = Some(idx_entries);
+        self.finalize_hash_and_drop().await;
         Ok(())
     }
 
@@ -1638,5 +1676,371 @@ mod tests {
         let duration = start.elapsed();
         tracing::info!("test executed in: {:.2?}", duration);
         tracing::info!("original total size: {}", total_original_size);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Unit tests for the helpers extracted from `inner_encode` and `try_as_offset_delta`.
+    //
+    // Why these exist: the original `inner_encode` (~125 LOC) and `try_as_offset_delta`
+    // (~114 LOC) bundled 6 and 3 responsibilities respectively. The refactor split each
+    // responsibility into a small helper so it can be reasoned about — and tested — in
+    // isolation. The end-to-end `test_pack_encoder*` tests above still cover the integrated
+    // behaviour; these tests pin the contracts of the new helpers so future edits cannot
+    // silently change them.
+    // ---------------------------------------------------------------------------------------
+
+    fn make_test_entry_with(obj_type: ObjectType, data: Vec<u8>, chain_len: usize) -> Entry {
+        // Caller is responsible for setting the thread-local hash kind via
+        // `set_hash_kind_for_test` and holding the resulting guard.
+        Entry {
+            obj_type,
+            hash: ObjectHash::new(&data),
+            data,
+            chain_len,
+        }
+    }
+
+    fn make_meta(entry: Entry) -> MetaAttached<Entry, EntryMeta> {
+        MetaAttached {
+            inner: entry,
+            meta: EntryMeta::new(),
+        }
+    }
+
+    // --- A. helpers extracted from inner_encode --------------------------------------------
+
+    #[tokio::test]
+    async fn test_check_not_started_returns_err_when_already_started() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut encoder = PackEncoder::new(1, 0, tx);
+        encoder.start_encoding = true;
+        let err = encoder
+            .check_not_started()
+            .expect_err("must reject re-entry");
+        assert!(matches!(err, GitError::PackEncodeError(_)));
+    }
+
+    #[tokio::test]
+    async fn test_write_pack_header_emits_12_bytes_and_updates_hash() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut encoder = PackEncoder::new(4, 0, tx);
+
+        encoder.write_pack_header().await;
+        drop(encoder); // close sender so rx terminates
+
+        let chunk = rx.recv().await.expect("header chunk");
+        assert_eq!(chunk.len(), 12, "pack header must be exactly 12 bytes");
+        assert_eq!(&chunk[..4], b"PACK", "must start with PACK magic");
+        assert_eq!(
+            &chunk[4..8],
+            &[0, 0, 0, 2],
+            "version must be 2 (big endian)"
+        );
+        assert_eq!(&chunk[8..12], &4u32.to_be_bytes(), "object count = 4");
+    }
+
+    #[tokio::test]
+    async fn test_bucket_entries_by_type_separates_four_kinds() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (entry_tx, mut entry_rx) = mpsc::channel(8);
+
+        // Send two of each known type plus check that order within each bucket is preserved.
+        for (i, ty) in [
+            ObjectType::Commit,
+            ObjectType::Tree,
+            ObjectType::Blob,
+            ObjectType::Tag,
+            ObjectType::Commit,
+            ObjectType::Tree,
+            ObjectType::Blob,
+            ObjectType::Tag,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let entry = make_test_entry_with(*ty, format!("payload-{i}").into_bytes(), 0);
+            entry_tx.send(make_meta(entry)).await.unwrap();
+        }
+        drop(entry_tx);
+
+        let (commits, trees, blobs, tags) = PackEncoder::bucket_entries_by_type(&mut entry_rx)
+            .await
+            .expect("bucketing must succeed");
+        assert_eq!(commits.len(), 2);
+        assert_eq!(trees.len(), 2);
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(tags.len(), 2);
+        // first commit was index 0, second commit was index 4 — ordering inside the bucket
+        // must follow channel arrival order so downstream `magic_sort` sees a stable input.
+        assert_eq!(commits[0].inner.data, b"payload-0");
+        assert_eq!(commits[1].inner.data, b"payload-4");
+    }
+
+    #[tokio::test]
+    async fn test_bucket_entries_by_type_rejects_ai_object() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (entry_tx, mut entry_rx) = mpsc::channel(2);
+
+        let entry = make_test_entry_with(ObjectType::Task, b"ai-task".to_vec(), 0);
+        entry_tx.send(make_meta(entry)).await.unwrap();
+        drop(entry_tx);
+
+        let err = PackEncoder::bucket_entries_by_type(&mut entry_rx)
+            .await
+            .expect_err("must reject AI object");
+        assert!(matches!(err, GitError::PackEncodeError(_)));
+    }
+
+    #[tokio::test]
+    async fn test_sort_buckets_uses_magic_sort_ordering_by_size() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        // Two blob entries without file paths: `magic_sort` falls through to ordering by
+        // descending data length, so the longer payload must sort first.
+        let short = make_meta(make_test_entry_with(ObjectType::Blob, b"aa".to_vec(), 0));
+        let long = make_meta(make_test_entry_with(
+            ObjectType::Blob,
+            b"aaaaaaaaaa".to_vec(),
+            0,
+        ));
+        let mut buckets: Buckets = (Vec::new(), Vec::new(), vec![short, long], Vec::new());
+        PackEncoder::sort_buckets(&mut buckets);
+        assert_eq!(buckets.2[0].inner.data.len(), 10, "longer blob first");
+        assert_eq!(buckets.2[1].inner.data.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_write_bucket_results_and_finalize_empty_input() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (tx, mut rx) = mpsc::channel(4);
+        // `encode_header` asserts object_number != 0, so pick 1 even though we feed empty
+        // buckets — the assertion is unrelated to what `write_bucket_results` does.
+        let mut encoder = PackEncoder::new(1, 10, tx);
+
+        // Simulate: write_pack_header already ran (so the running hash is seeded), then we
+        // feed an empty result vec, then finalise.
+        encoder.write_pack_header().await;
+        encoder
+            .write_bucket_results(vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()])
+            .await;
+        encoder.finalize_hash_and_drop().await;
+
+        assert!(encoder.final_hash.is_some(), "final hash must be computed");
+        assert_eq!(
+            encoder.idx_entries.as_ref().unwrap().len(),
+            0,
+            "idx must be empty for empty input"
+        );
+
+        // Two chunks should have arrived: the 12-byte header and the trailing hash.
+        let header = rx.recv().await.expect("header chunk");
+        assert_eq!(header.len(), 12);
+        let trailer = rx.recv().await.expect("trailing hash chunk");
+        assert!(
+            trailer.len() == 20 || trailer.len() == 32,
+            "trailer must be the pack hash (sha1=20 or sha256=32)"
+        );
+        // pack_sender must have been dropped: rx now returns None.
+        assert!(rx.recv().await.is_none(), "sender must be dropped");
+    }
+
+    #[tokio::test]
+    async fn test_write_bucket_results_accumulates_offset_and_idx() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut encoder = PackEncoder::new(1, 10, tx);
+
+        encoder.write_pack_header().await;
+        let offset_after_header = encoder.inner_offset;
+        assert_eq!(offset_after_header, 12, "encoder seeds offset past header");
+
+        // Two pre-encoded fake objects of known sizes.
+        let entry = make_test_entry_with(ObjectType::Blob, b"hello".to_vec(), 0);
+        let blob1 = (vec![0xAAu8; 7], IndexEntry::new(&entry, 0));
+        let blob2 = (vec![0xBBu8; 11], IndexEntry::new(&entry, 0));
+
+        encoder
+            .write_bucket_results(vec![vec![blob1.clone(), blob2.clone()]])
+            .await;
+
+        assert_eq!(
+            encoder.inner_offset,
+            12 + 7 + 11,
+            "inner_offset must accumulate header + every written chunk"
+        );
+        let idx = encoder.idx_entries.as_ref().unwrap();
+        assert_eq!(idx.len(), 2);
+        // First object's idx offset must equal the offset *before* its bytes were written
+        // (i.e. just after the header). This is what makes the .idx point at the right byte.
+        assert_eq!(idx[0].offset, 12);
+        assert_eq!(idx[1].offset, 12 + 7);
+
+        // Drop encoder so receiver terminates, then check what was sent.
+        drop(encoder);
+        let mut seen: Vec<u8> = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            seen.extend(chunk);
+        }
+        // header (12) + blob1 (7) + blob2 (11) = 30 bytes
+        assert_eq!(seen.len(), 12 + 7 + 11);
+        assert_eq!(&seen[12..19], &[0xAA; 7]);
+        assert_eq!(&seen[19..30], &[0xBB; 11]);
+    }
+
+    #[tokio::test]
+    async fn test_finalize_hash_and_drop_emits_hash_and_closes_sender() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut encoder = PackEncoder::new(1, 0, tx);
+
+        encoder.finalize_hash_and_drop().await;
+        assert!(encoder.final_hash.is_some());
+
+        let trailer = rx.recv().await.expect("trailer");
+        assert_eq!(trailer.len(), 20, "sha1 trailer must be 20 bytes");
+        assert!(rx.recv().await.is_none(), "sender must be dropped");
+    }
+
+    // --- B. helpers extracted from try_as_offset_delta -------------------------------------
+
+    #[test]
+    fn test_score_delta_candidates_filters_by_type_and_chain() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        // The query entry: a Blob with 200 bytes of `a`.
+        let query = make_test_entry_with(ObjectType::Blob, vec![b'a'; 200], 0);
+
+        // Build a window with four bases:
+        //   - same type & data: chain_len = 0  → should pass all filters and become candidate
+        //   - same type & data: chain_len = MAX_CHAIN_LEN → filtered out (chain too long)
+        //   - different type  : filtered out by type check
+        //   - identical hash  : filtered out by hash check
+        let base_pass = make_test_entry_with(ObjectType::Blob, vec![b'a'; 200], 0);
+        let mut base_pass_unique_hash = base_pass.clone();
+        // Tweak data slightly so its hash differs from the query but cheap_similar still
+        // matches (first 128 bytes identical).
+        base_pass_unique_hash.data[150] = b'A';
+        base_pass_unique_hash.hash = ObjectHash::new(&base_pass_unique_hash.data);
+
+        let base_chain_too_long = Entry {
+            chain_len: MAX_CHAIN_LEN,
+            ..base_pass_unique_hash.clone()
+        };
+
+        let base_wrong_type = make_test_entry_with(ObjectType::Tree, vec![b'a'; 200], 0);
+
+        let base_same_hash = query.clone(); // same hash as query
+
+        let mut window: VecDeque<(Entry, usize)> = VecDeque::new();
+        window.push_back((base_pass_unique_hash, 0));
+        window.push_back((base_chain_too_long, 100));
+        window.push_back((base_wrong_type, 200));
+        window.push_back((base_same_hash, 300));
+
+        let candidates = PackEncoder::score_delta_candidates(&window, &query);
+        // The pass candidate sits at offset 0; the three filtered ones sit at 100/200/300.
+        // Whether the pass candidate ultimately survives the rate threshold depends on the
+        // heuristic encoder's output, which we don't pin here. What this test pins is the
+        // three structural filters: type, chain, hash. None of the filtered offsets may
+        // appear in the result.
+        let offsets: Vec<usize> = candidates.iter().map(|(_, base)| base.1).collect();
+        assert!(
+            !offsets.contains(&100),
+            "candidate with chain_len = MAX_CHAIN_LEN must be filtered"
+        );
+        assert!(
+            !offsets.contains(&200),
+            "candidate with different obj_type must be filtered"
+        );
+        assert!(
+            !offsets.contains(&300),
+            "candidate with identical hash must be filtered"
+        );
+        assert!(
+            candidates.len() <= 1,
+            "after the three filters, at most one candidate (the pass one) may remain"
+        );
+    }
+
+    #[test]
+    fn test_score_delta_candidates_filters_by_size_ratio() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        // Query is 400 bytes, base is 100 bytes → sym_ratio = 100/400 = 0.25 < 0.5 → filtered.
+        let query = make_test_entry_with(ObjectType::Blob, vec![b'x'; 400], 0);
+        let base_too_small = make_test_entry_with(ObjectType::Blob, vec![b'x'; 100], 0);
+
+        let mut window: VecDeque<(Entry, usize)> = VecDeque::new();
+        window.push_back((base_too_small, 0));
+
+        let candidates = PackEncoder::score_delta_candidates(&window, &query);
+        assert_eq!(
+            candidates.len(),
+            0,
+            "size-ratio filter must drop this candidate"
+        );
+    }
+
+    #[test]
+    fn test_pick_best_base_returns_none_for_empty() {
+        let candidates: Vec<(f64, &(Entry, usize))> = Vec::new();
+        assert!(PackEncoder::pick_best_base(candidates).is_none());
+    }
+
+    #[test]
+    fn test_pick_best_base_uses_rate_then_chain_len() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        // Two candidates whose rates differ by more than `tie_epsilon = 0.15`:
+        // the higher rate must win regardless of chain_len.
+        let a = (make_test_entry_with(ObjectType::Blob, b"a".to_vec(), 10), 0);
+        let b = (make_test_entry_with(ObjectType::Blob, b"b".to_vec(), 0), 1);
+        let candidates = vec![(0.60, &a), (0.90, &b)];
+        let picked = PackEncoder::pick_best_base(candidates).unwrap();
+        assert_eq!(picked.1, 1, "higher rate wins outside tie band");
+
+        // Two candidates whose rates are within `tie_epsilon`: longer chain_len must win.
+        let c = (
+            make_test_entry_with(ObjectType::Blob, b"c".to_vec(), 5),
+            100,
+        );
+        let d = (
+            make_test_entry_with(ObjectType::Blob, b"d".to_vec(), 12),
+            200,
+        );
+        let candidates = vec![(0.70, &c), (0.75, &d)];
+        let picked = PackEncoder::pick_best_base(candidates).unwrap();
+        assert_eq!(
+            picked.1, 200,
+            "within tie band, longer existing chain wins (the chain_len=12 base)"
+        );
+    }
+
+    // --- C. End-to-end regression: refactor must not change pack format -------------------
+
+    #[tokio::test]
+    async fn test_inner_encode_refactor_produces_valid_pack_with_delta() {
+        // Smoke test that the assembled inner_encode (now delegating to 6 helpers) still
+        // produces a pack that `check_format` can decode. This is in addition to the larger
+        // `test_pack_encoder_*` tests above; it gives a fast feedback signal during edits to
+        // any individual helper.
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (entry_tx, entry_rx) = mpsc::channel::<MetaAttached<Entry, EntryMeta>>(8);
+
+        let str_vec = vec!["abcdefghij", "abcdefghi!", "abcdefghj!", "totally other"];
+        let mut encoder = PackEncoder::new(str_vec.len(), 4, tx);
+
+        let handle = tokio::spawn(async move { encoder.encode(entry_rx).await.unwrap() });
+        for s in &str_vec {
+            let blob = Blob::from_content(s);
+            let entry: Entry = blob.into();
+            entry_tx.send(make_meta(entry)).await.unwrap();
+        }
+        drop(entry_tx);
+        handle.await.unwrap();
+
+        let mut pack = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            pack.extend(chunk);
+        }
+        check_format(&pack);
     }
 }

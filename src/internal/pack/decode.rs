@@ -520,7 +520,11 @@ impl Pack {
         }
         log_info(i, self);
         let render_hash = reader.final_hash();
-        self.signature = ObjectHash::from_stream(&mut reader).unwrap();
+        self.signature = ObjectHash::from_stream(&mut reader)
+            .map_err(|e| GitError::InvalidPackFile(format!(
+                "Failed to read pack file signature: {}",
+                e
+            )))?;
 
         if render_hash != self.signature {
             return Err(GitError::InvalidPackFile(format!(
